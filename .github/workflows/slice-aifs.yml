@@ -1,0 +1,99 @@
+name: Slice East Coast ECMWF AIFS & AIFS Wave
+
+on:
+  schedule:
+    # Runs 4x daily shortly after ECMWF finishes publishing 18Z, 00Z, 06Z, and 12Z AIFS + AIFS Single Wave
+    - cron: '50 1,7,13,19 * * *'
+  workflow_dispatch:
+    inputs:
+      source_mirror:
+        description: 'ECMWF Open Data mirror (aws or ecmwf)'
+        required: false
+        default: 'aws'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "aifs-east-coast-slicer"
+  cancel-in-progress: false
+
+jobs:
+  slice-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy_pages.outputs.page_url }}
+    env:
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+
+    steps:
+      - name: Checkout slicer repository
+        uses: actions/checkout@v4
+
+      - name: Install ecCodes C library & Python 3.12
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libeccodes-dev libeccodes-tools
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Download & slice East Coast AIFS Single + AIFS Single Wave (ME to Key West)
+        env:
+          ECMWF_MIRROR: ${{ github.event.inputs.source_mirror || 'aws' }}
+        run: |
+          python scripts/slice_east_coast_aifs.py --out-dir dist/v1
+
+      - name: Create root landing page with attribution & feed health
+        run: |
+          cat > dist/index.html << 'HTML'
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8" />
+            <title>EastCoast Helm — ECMWF AIFS & AIFS Single Wave Feed</title>
+            <style>
+              body { font-family: system-ui, sans-serif; background: #06111C; color: #F1F5F9; padding: 2rem; max-width: 720px; margin: auto; }
+              a { color: #38BDF8; }
+              code { background: #0E2236; padding: 0.2rem 0.4rem; border-radius: 4px; }
+            </style>
+          </head>
+          <body>
+            <h1>EastCoast Helm — US East Coast AIFS Marine Feed</h1>
+            <p>Static 0.25&deg; U.S. Atlantic corridor slice (23.5&deg;N&ndash;45.5&deg;N, 82.5&deg;W&ndash;65.0&deg;W) updated 4&times; daily.</p>
+            <ul>
+              <li><a href="./v1/meta.json"><code>/v1/meta.json</code></a> — Latest cycle metadata</li>
+              <li><a href="./v1/stations/southport_nc.json"><code>/v1/stations/southport_nc.json</code></a> — Sample preset station</li>
+              <li><a href="./v1/strips/lat_33.json"><code>/v1/strips/lat_33.json</code></a> — Sample 1&deg; latitude offshore strip</li>
+            </ul>
+            <p><small>Attribution: Based on ECMWF AIFS Single &amp; AIFS Single Wave Open Data licensed under <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. Modified (cropped, unit-converted &amp; JSON-formatted) for EastCoast Helm.</small></p>
+          </body>
+          </html>
+          HTML
+
+      - name: Upload artifact to GitHub Pages (Zero-Secret Free CDN)
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./dist
+
+      - name: Deploy to GitHub Pages
+        id: deploy_pages
+        uses: actions/deploy-pages@v4
+
+      - name: Optional Upload to Cloudflare R2 (auto-runs if R2 secrets are configured)
+        if: ${{ env.R2_ACCOUNT_ID != '' && env.R2_ACCESS_KEY_ID != '' && env.R2_SECRET_ACCESS_KEY != '' && env.R2_BUCKET != '' }}
+        run: |
+          python scripts/upload_to_r2.py --dist-dir dist
