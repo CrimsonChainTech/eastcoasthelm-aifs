@@ -1,9 +1,8 @@
-name: Slice East Coast ECMWF AIFS & AIFS Wave
+name: Slice East Coast ECMWF AIFS + 3km NOAA RRFS/HRRR
 
 on:
   schedule:
-    # Runs 4x daily shortly after ECMWF finishes publishing 18Z, 00Z, 06Z, and 12Z AIFS + AIFS Single Wave
-    - cron: '50 1,7,13,19 * * *'
+    - cron: '48 1,4,7,10,13,16,19,22 * * *'
   workflow_dispatch:
     inputs:
       source_mirror:
@@ -17,13 +16,13 @@ permissions:
   id-token: write
 
 concurrency:
-  group: "aifs-east-coast-slicer"
+  group: "eastcoasthelm-marine-slicer"
   cancel-in-progress: false
 
 jobs:
   slice-and-publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     environment:
       name: github-pages
       url: ${{ steps.deploy_pages.outputs.page_url }}
@@ -54,11 +53,17 @@ jobs:
           pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Download & slice East Coast AIFS Single + AIFS Single Wave (ME to Key West)
+      - name: Slice 7-Day East Coast ECMWF AIFS Single + AIFS Single Wave (ME to Key West)
         env:
           ECMWF_MIRROR: ${{ github.event.inputs.source_mirror || 'aws' }}
         run: |
-          python scripts/slice_east_coast_aifs.py --out-dir dist/v1
+          if [ -f scripts/slice_east_coast_aifs.py ]; then
+            python scripts/slice_east_coast_aifs.py --out-dir dist/v1
+          fi
+
+      - name: Slice 0-18h 3km NOAA RRFS / HRRR Storm-Scale Wind & Outflow Gusts (AWS NODD)
+        run: |
+          python scripts/slice_east_coast_rrfs_hrrr.py --out-dir dist/v1/rrfs
 
       - name: Create root landing page with attribution & feed health
         run: |
@@ -67,22 +72,23 @@ jobs:
           <html lang="en">
           <head>
             <meta charset="utf-8" />
-            <title>EastCoast Helm — ECMWF AIFS & AIFS Single Wave Feed</title>
+            <title>EastCoast Helm — 3km NOAA RRFS/HRRR &amp; ECMWF AIFS Marine Feed</title>
             <style>
-              body { font-family: system-ui, sans-serif; background: #06111C; color: #F1F5F9; padding: 2rem; max-width: 720px; margin: auto; }
+              body { font-family: system-ui, sans-serif; background: #06111C; color: #F1F5F9; padding: 2rem; max-width: 740px; margin: auto; }
               a { color: #38BDF8; }
               code { background: #0E2236; padding: 0.2rem 0.4rem; border-radius: 4px; }
             </style>
           </head>
           <body>
-            <h1>EastCoast Helm — US East Coast AIFS Marine Feed</h1>
-            <p>Static 0.25&deg; U.S. Atlantic corridor slice (23.5&deg;N&ndash;45.5&deg;N, 82.5&deg;W&ndash;65.0&deg;W) updated 4&times; daily.</p>
+            <h1>EastCoast Helm — US East Coast Marine Model Feeds</h1>
+            <p>U.S. Atlantic marine corridor slices (23.5&deg;N&ndash;45.5&deg;N, 82.5&deg;W&ndash;65.0&deg;W):</p>
             <ul>
-              <li><a href="./v1/meta.json"><code>/v1/meta.json</code></a> — Latest cycle metadata</li>
-              <li><a href="./v1/stations/southport_nc.json"><code>/v1/stations/southport_nc.json</code></a> — Sample preset station</li>
-              <li><a href="./v1/strips/lat_33.json"><code>/v1/strips/lat_33.json</code></a> — Sample 1&deg; latitude offshore strip</li>
+              <li><a href="./v1/rrfs/meta.json"><code>/v1/rrfs/meta.json</code></a> — 0&ndash;18h 3 km NOAA RRFS / HRRR Storm-Scale Wind &amp; Outflow Gusts</li>
+              <li><a href="./v1/rrfs/stations/southport_nc.json"><code>/v1/rrfs/stations/southport_nc.json</code></a> — Sample 3 km preset station</li>
+              <li><a href="./v1/meta.json"><code>/v1/meta.json</code></a> — 7-Day ECMWF AIFS &amp; AIFS Single Wave metadata</li>
+              <li><a href="./v1/stations/southport_nc.json"><code>/v1/stations/southport_nc.json</code></a> — Sample AIFS preset station</li>
             </ul>
-            <p><small>Attribution: Based on ECMWF AIFS Single &amp; AIFS Single Wave Open Data licensed under <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. Modified (cropped, unit-converted &amp; JSON-formatted) for EastCoast Helm.</small></p>
+            <p><small>Attribution: NOAA RRFS/HRRR public-domain Open Data Dissemination (NODD); ECMWF AIFS Single &amp; AIFS Single Wave Open Data licensed under <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>.</small></p>
           </body>
           </html>
           HTML
@@ -96,7 +102,9 @@ jobs:
         id: deploy_pages
         uses: actions/deploy-pages@v4
 
-      - name: Optional Upload to Cloudflare R2 (auto-runs if R2 secrets are configured)
+      - name: Optional Upload to Cloudflare R2
         if: ${{ env.R2_ACCOUNT_ID != '' && env.R2_ACCESS_KEY_ID != '' && env.R2_SECRET_ACCESS_KEY != '' && env.R2_BUCKET != '' }}
         run: |
-          python scripts/upload_to_r2.py --dist-dir dist
+          if [ -f scripts/upload_to_r2.py ]; then
+            python scripts/upload_to_r2.py --dist-dir dist
+          fi
