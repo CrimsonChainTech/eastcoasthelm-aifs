@@ -28,6 +28,7 @@ jobs:
       url: ${{ steps.deploy_pages.outputs.page_url }}
     env:
       GIT_DEFAULT_HASH: sha256
+      PYTHONUNBUFFERED: "1"
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -53,17 +54,41 @@ jobs:
           pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Slice 7-Day East Coast ECMWF AIFS Single + AIFS Single Wave (ME to Key West)
+      - name: Slice 0-18h 3km NOAA RRFS / HRRR Storm-Scale Wind & Outflow Gusts (AWS NODD)
+        timeout-minutes: 8
+        continue-on-error: true
+        run: |
+          mkdir -p dist/v1/rrfs
+          python scripts/slice_east_coast_rrfs_hrrr.py --out-dir dist/v1/rrfs
+
+      - name: Slice 7-Day East Coast ECMWF AIFS Single + AIFS Single Wave (Primary Mirror)
+        timeout-minutes: 8
+        continue-on-error: true
         env:
           ECMWF_MIRROR: ${{ github.event.inputs.source_mirror || 'aws' }}
         run: |
+          mkdir -p dist/v1
           if [ -f scripts/slice_east_coast_aifs.py ]; then
             python scripts/slice_east_coast_aifs.py --out-dir dist/v1
           fi
 
-      - name: Slice 0-18h 3km NOAA RRFS / HRRR Storm-Scale Wind & Outflow Gusts (AWS NODD)
+      - name: Fallback 7-Day ECMWF AIFS Slice (ECMWF Direct Mirror if Primary Timed Out)
+        timeout-minutes: 7
+        continue-on-error: true
+        env:
+          ECMWF_MIRROR: ecmwf
         run: |
-          python scripts/slice_east_coast_rrfs_hrrr.py --out-dir dist/v1/rrfs
+          if [ ! -f dist/v1/meta.json ] && [ -f scripts/slice_east_coast_aifs.py ]; then
+            echo "Primary mirror did not produce dist/v1/meta.json — retrying on ecmwf direct mirror..."
+            python scripts/slice_east_coast_aifs.py --out-dir dist/v1
+          fi
+
+      - name: Verify at least one marine model slice succeeded
+        run: |
+          if [ ! -f dist/v1/meta.json ] && [ ! -f dist/v1/rrfs/meta.json ]; then
+            echo "ERROR: Neither 3km RRFS/HRRR nor ECMWF AIFS produced meta.json"
+            exit 1
+          fi
 
       - name: Create root landing page with attribution & feed health
         run: |
