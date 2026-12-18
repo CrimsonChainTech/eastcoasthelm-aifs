@@ -4,8 +4,8 @@ EastCoast Helm — 3 km NOAA RRFS / HRRR Storm-Scale Coastal Slicer (Hours 0..18
 Uses HTTP Range byte-slice requests against NOAA Open Data Dissemination (NODD) AWS S3 .idx files
 so only 5 fields (UGRD:10m, VGRD:10m, GUST:surface, TMP:2m, REFC:entire atmosphere) are downloaded
 (~2 MB/hour instead of ~150 MB full GRIB2 files), rotating Lambert Conformal / rotated-pole
-grid-relative winds to true Earth-relative East/North vectors before cropping the U.S. Atlantic
-corridor (23.5N..45.5N, 82.5W..65.0W) into static JSON files under dist/v1/rrfs/.
+grid-relative winds to true Earth-relative East/North vectors and sanitizing NaN/Inf fill cells
+before cropping the U.S. Atlantic corridor (23.5N..45.5N, 82.5W..65.0W) under dist/v1/rrfs/.
 """
 import argparse
 import datetime as dt
@@ -13,6 +13,7 @@ import json
 import math
 import os
 import tempfile
+import time
 import cfgrib
 import numpy as np
 import requests
@@ -55,6 +56,19 @@ WANTED_PATTERNS = [
     ":REFC:entire atmosphere:",
 ]
 
+def get_with_retry(sess, url, headers=None, timeout=25, attempts=3):
+    last_err = None
+    for attempt in range(attempts):
+        try:
+            resp = sess.get(url, headers=headers, timeout=timeout)
+            resp.raise_for_status()
+            return resp
+        except requests.RequestException as err:
+            last_err = err
+            if attempt + 1 < attempts:
+                time.sleep(1.2 * (attempt + 1))
+    raise last_err
+
 def find_latest_cycle():
     now_utc = dt.datetime.now(dt.timezone.utc)
     sess = requests.Session()
@@ -85,8 +99,7 @@ def find_latest_cycle():
     raise RuntimeError("No complete 0..18h NOAA 3km RRFS or HRRR cycle found on AWS NODD")
 
 def fetch_byte_sliced_grib(sess, grib_url):
-    idx_resp = sess.get(grib_url + ".idx", timeout=15)
-    idx_resp.raise_for_status()
+    idx_resp = get_with_retry(sess, grib_url + ".idx", timeout=15)
     lines = [ln.strip() for ln in idx_resp.text.splitlines() if ln.strip()]
     entries = []
     for ln in lines:
@@ -106,8 +119,7 @@ def fetch_byte_sliced_grib(sess, grib_url):
     blob = bytearray()
     for s_b, e_b in ranges:
         hdr = {"Range": f"bytes={s_b}-{e_b}"}
-        part = sess.get(grib_url, headers=hdr, timeout=25)
-        part.raise_for_status()
+        part = get_with_retry(sess, grib_url, headers=hdr, timeout=25)
         blob.extend(part.content)
     return bytes(blob)
 
@@ -159,6 +171,10 @@ def compute_grid_to_earth_jacobian(lats2d, lons2d):
     jy_n = (jy_n / jmag).astype(np.float32)
     return ix_e, iy_n, jx_e, jy_n
 
+def sanitize_to_int_list(arr, lo, hi, nan_fill=0.0):
+    clean = np.nan_to_num(arr, nan=nan_fill, posinf=float(hi), neginf=float(lo))
+    return np.clip(np.rint(clean), lo, hi).astype(np.int32).tolist()
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", default="dist/v1/rrfs")
@@ -184,7 +200,11 @@ def main():
 
     for fhr in range(0, 19):
         grib_url = url_tmpl.format(fhr=fhr)
-        raw_bytes = fetch_byte_sliced_grib(sess, grib_url)
+        try:
+            raw_bytes = fetch_byte_sliced_grib(sess, grib_url)
+        except requests.RequestException as err:
+            print(f"Warning: skipping fhr={fhr:02d} due to download error: {err}")
+            continue
         if not raw_bytes:
             continue
         lats2d, lons2d, fields, uv_grid_rel = decode_hour_slice(raw_bytes)
@@ -195,6 +215,8 @@ def main():
         v_raw = fields.get("v10", fields.get("v"))
         if u_raw is None or v_raw is None:
             continue
+        u_raw = np.nan_to_num(u_raw, nan=0.0, posinf=0.0, neginf=0.0)
+        v_raw = np.nan_to_num(v_raw, nan=0.0, posinf=0.0, neginf=0.0)
         g_ms = fields.get("gust")
         t_k = fields.get("t2m", fields.get("t"))
         refc = fields.get("refc", fields.get("veril"))
@@ -241,9 +263,12 @@ def main():
             iy, ix = station_ij[sid]
             u_kt = float(u_ms[iy, ix]) * 1.94384
             v_kt = float(v_ms[iy, ix]) * 1.94384
+            if not (math.isfinite(u_kt) and math.isfinite(v_kt)):
+                u_kt, v_kt = 0.0, 0.0
             spd_kt = math.hypot(u_kt, v_kt)
             w_deg = (math.degrees(math.atan2(-u_kt, -v_kt)) + 360.0) % 360.0
-            gst_kt = max(spd_kt + 2.0, float(g_ms[iy, ix]) * 1.94384) if g_ms is not None else max(spd_kt + 3.0, spd_kt * 1.30)
+            g_val = float(g_ms[iy, ix]) if g_ms is not None else float("nan")
+            gst_kt = max(spd_kt + 2.0, g_val * 1.94384) if math.isfinite(g_val) else max(spd_kt + 3.0, spd_kt * 1.30)
             rec = {
                 "t": valid_ms,
                 "wKt": round(spd_kt, 1),
@@ -251,23 +276,33 @@ def main():
                 "wDeg": round(w_deg, 0),
             }
             if t_k is not None:
-                rec["tmpF"] = round((float(t_k[iy, ix]) - 273.15) * 9.0 / 5.0 + 32.0, 1)
+                tk_val = float(t_k[iy, ix])
+                if math.isfinite(tk_val) and 180.0 < tk_val < 340.0:
+                    rec["tmpF"] = round((tk_val - 273.15) * 9.0 / 5.0 + 32.0, 1)
             if refc is not None:
-                rec["dbz"] = max(0, int(round(float(refc[iy, ix]))))
+                rf_val = float(refc[iy, ix])
+                rec["dbz"] = max(0, int(round(rf_val))) if math.isfinite(rf_val) else 0
             station_series[sid].append(rec)
 
         for band, binfo in band_defs.items():
             iy_arr, ix_arr = binfo["nn_ij"]
-            u10_deci = np.clip(np.rint(u_ms[iy_arr, ix_arr] * 1.94384 * 10.0), -1800, 1800).astype(int).tolist()
-            v10_deci = np.clip(np.rint(v_ms[iy_arr, ix_arr] * 1.94384 * 10.0), -1800, 1800).astype(int).tolist()
+            u_sub = u_ms[iy_arr, ix_arr] * 1.94384
+            v_sub = v_ms[iy_arr, ix_arr] * 1.94384
+            spd_sub = np.hypot(u_sub, v_sub)
+            u10_deci = sanitize_to_int_list(u_sub * 10.0, -1800, 1800, nan_fill=0.0)
+            v10_deci = sanitize_to_int_list(v_sub * 10.0, -1800, 1800, nan_fill=0.0)
             step_obj = {"t": valid_ms, "u10": u10_deci, "v10": v10_deci}
             if g_ms is not None:
-                step_obj["g10"] = np.clip(np.rint(g_ms[iy_arr, ix_arr] * 1.94384 * 10.0), 0, 2200).astype(int).tolist()
+                g_raw_kt = g_ms[iy_arr, ix_arr] * 1.94384
+                g_fallback_kt = np.maximum(spd_sub + 3.0, spd_sub * 1.30)
+                g_clean_kt = np.where(np.isfinite(g_raw_kt), np.maximum(spd_sub + 2.0, g_raw_kt), g_fallback_kt)
+                step_obj["g10"] = sanitize_to_int_list(g_clean_kt * 10.0, 0, 2200, nan_fill=0.0)
             if t_k is not None:
-                tf_arr = (t_k[iy_arr, ix_arr] - 273.15) * 9.0 / 5.0 + 32.0
-                step_obj["tmp10"] = np.clip(np.rint(tf_arr * 10.0), -400, 1300).astype(int).tolist()
+                tk_sub = t_k[iy_arr, ix_arr]
+                tf_arr = np.where(np.isfinite(tk_sub), (tk_sub - 273.15) * 9.0 / 5.0 + 32.0, 68.0)
+                step_obj["tmp10"] = sanitize_to_int_list(tf_arr * 10.0, -400, 1300, nan_fill=680.0)
             if refc is not None:
-                step_obj["dbz"] = np.clip(np.rint(refc[iy_arr, ix_arr]), 0, 80).astype(int).tolist()
+                step_obj["dbz"] = sanitize_to_int_list(refc[iy_arr, ix_arr], 0, 80, nan_fill=0.0)
             binfo["steps"].append(step_obj)
 
     for sid, series in station_series.items():
@@ -297,6 +332,7 @@ def main():
                 "model": model_label,
                 "horizonHours": 18,
                 "earthRelativeRotated": True,
+                "nanHardened": True,
                 "stationsCount": len(PRESET_SPOTS),
                 "latBands": [23, 44],
                 "source": "NOAA Open Data Dissemination (NODD) AWS S3 Public Domain",
