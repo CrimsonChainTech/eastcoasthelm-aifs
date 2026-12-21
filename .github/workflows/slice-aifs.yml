@@ -22,7 +22,7 @@ concurrency:
 jobs:
   slice-and-publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     environment:
       name: github-pages
       url: ${{ steps.deploy_pages.outputs.page_url }}
@@ -40,8 +40,18 @@ jobs:
 
       - name: Install ecCodes C library
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libeccodes-dev libeccodes-tools
+          for attempt in 1 2 3; do
+            if sudo DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 -o DPkg::Lock::Timeout=60 && \
+               sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Acquire::Retries=3 -o DPkg::Lock::Timeout=60 libeccodes-dev libeccodes-tools; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 100
+            fi
+            echo "Transient apt-get failure (attempt $attempt/3); clearing apt lists and retrying in 10s..."
+            sudo rm -rf /var/lib/apt/lists/*
+            sleep 10
+          done
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v6
@@ -54,39 +64,115 @@ jobs:
           pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Seed baseline feed from live GitHub Pages (preserve valid cycle on partial failure)
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          python - << 'PY'
+          import concurrent.futures, os, urllib.request
+
+          owner = os.environ.get("REPO_OWNER", "crimsonchaintech").lower()
+          repo = os.environ.get("REPO_NAME", "eastcoasthelm-aifs")
+          base = f"https://{owner}.github.io/{repo}/v1"
+
+          spots = [
+              "portland_me", "portsmouth_nh", "boston_ma", "chatham_ma", "point_judith_ri",
+              "montauk_ny", "shinnecock_ny", "sandy_hook_nj", "cape_may_nj", "ocean_city_md",
+              "chesapeake_va", "oregon_inlet_nc", "hatteras_nc", "morehead_nc", "wrightsville_nc",
+              "southport_nc", "oak_island_nc", "murrells_sc", "charleston_sc", "hilton_head_sc",
+              "savannah_ga", "mayport_fl", "ponce_inlet_fl", "canaveral_fl", "jupiter_fl",
+              "miami_fl", "key_west_fl",
+          ]
+          rel_paths = ["meta.json", "rrfs/meta.json"]
+          for s in spots:
+              rel_paths.append(f"stations/{s}.json")
+              rel_paths.append(f"rrfs/stations/{s}.json")
+          for band in range(23, 46):
+              rel_paths.append(f"strips/lat_{band}.json")
+              rel_paths.append(f"rrfs/strips/lat_{band}.json")
+
+          def pull(rel):
+              url = f"{base}/{rel}"
+              dst = os.path.join("dist_prev", "v1", rel)
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "EastCoastHelm-Slicer-Seed/1.0"})
+                  with urllib.request.urlopen(req, timeout=8) as r:
+                      if r.status == 200:
+                          data = r.read()
+                          if len(data) > 16:
+                              os.makedirs(os.path.dirname(dst), exist_ok=True)
+                              with open(dst, "wb") as f:
+                                  f.write(data)
+                              return True
+              except Exception:
+                  pass
+              return False
+
+          with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+              seeded = sum(1 for ok in ex.map(pull, rel_paths) if ok)
+          print(f"Seeded {seeded} baseline files from {base}")
+          PY
+
       - name: Slice 0-18h 3km NOAA RRFS / HRRR Storm-Scale Wind & Outflow Gusts (AWS NODD)
         timeout-minutes: 8
         continue-on-error: true
         run: |
-          mkdir -p dist/v1/rrfs
-          python scripts/slice_east_coast_rrfs_hrrr.py --out-dir dist/v1/rrfs
+          mkdir -p dist_stage_rrfs/v1/rrfs
+          python scripts/slice_east_coast_rrfs_hrrr.py --out-dir dist_stage_rrfs/v1/rrfs
 
       - name: Slice 7-Day East Coast ECMWF AIFS Single + AIFS Single Wave (Primary Mirror)
-        timeout-minutes: 8
+        timeout-minutes: 15
         continue-on-error: true
         env:
           ECMWF_MIRROR: ${{ github.event.inputs.source_mirror || 'aws' }}
         run: |
-          mkdir -p dist/v1
+          mkdir -p dist_stage_aifs/v1
           if [ -f scripts/slice_east_coast_aifs.py ]; then
-            python scripts/slice_east_coast_aifs.py --out-dir dist/v1
+            python scripts/slice_east_coast_aifs.py --out-dir dist_stage_aifs/v1
           fi
 
       - name: Fallback 7-Day ECMWF AIFS Slice (ECMWF Direct Mirror if Primary Timed Out)
-        timeout-minutes: 7
+        timeout-minutes: 12
         continue-on-error: true
         env:
           ECMWF_MIRROR: ecmwf
         run: |
-          if [ ! -f dist/v1/meta.json ] && [ -f scripts/slice_east_coast_aifs.py ]; then
-            echo "Primary mirror did not produce dist/v1/meta.json — retrying on ecmwf direct mirror..."
-            python scripts/slice_east_coast_aifs.py --out-dir dist/v1
+          if [ ! -f dist_stage_aifs/v1/meta.json ] && [ -f scripts/slice_east_coast_aifs.py ]; then
+            echo "Primary mirror did not produce dist_stage_aifs/v1/meta.json — retrying on ecmwf direct mirror..."
+            rm -rf dist_stage_aifs/v1/*
+            python scripts/slice_east_coast_aifs.py --out-dir dist_stage_aifs/v1
           fi
 
-      - name: Verify at least one marine model slice succeeded
+      - name: Atomically assemble dist/v1 and verify fresh model output
         run: |
-          if [ ! -f dist/v1/meta.json ] && [ ! -f dist/v1/rrfs/meta.json ]; then
-            echo "ERROR: Neither 3km RRFS/HRRR nor ECMWF AIFS produced meta.json"
+          FRESH_COUNT=0
+          mkdir -p dist/v1
+
+          if [ -f dist_stage_aifs/v1/meta.json ]; then
+            cp -R dist_stage_aifs/v1/. dist/v1/
+            FRESH_COUNT=$((FRESH_COUNT + 1))
+            echo "Promoted fresh 7-Day ECMWF AIFS cycle."
+          elif [ -f dist_prev/v1/meta.json ]; then
+            cp -R dist_prev/v1/meta.json dist/v1/meta.json
+            [ -d dist_prev/v1/stations ] && cp -R dist_prev/v1/stations dist/v1/
+            [ -d dist_prev/v1/strips ] && cp -R dist_prev/v1/strips dist/v1/
+            echo "Preserved previous valid 7-Day ECMWF AIFS cycle."
+          fi
+
+          if [ -f dist_stage_rrfs/v1/rrfs/meta.json ]; then
+            mkdir -p dist/v1/rrfs
+            cp -R dist_stage_rrfs/v1/rrfs/. dist/v1/rrfs/
+            FRESH_COUNT=$((FRESH_COUNT + 1))
+            echo "Promoted fresh 3km NOAA RRFS/HRRR cycle."
+          elif [ -f dist_prev/v1/rrfs/meta.json ]; then
+            mkdir -p dist/v1/rrfs
+            cp -R dist_prev/v1/rrfs/. dist/v1/rrfs/
+            echo "Preserved previous valid 3km NOAA RRFS/HRRR cycle."
+          fi
+
+          if [ "$FRESH_COUNT" -eq 0 ]; then
+            echo "ERROR: Neither AIFS nor 3km RRFS/HRRR produced a fresh meta.json in this run"
             exit 1
           fi
 
@@ -119,13 +205,13 @@ jobs:
           HTML
 
       - name: Upload artifact to GitHub Pages
-        uses: actions/upload-pages-artifact@v4
+        uses: actions/upload-pages-artifact@v5
         with:
           path: ./dist
 
       - name: Deploy to GitHub Pages
         id: deploy_pages
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
 
       - name: Optional Upload to Cloudflare R2
         if: ${{ env.R2_ACCOUNT_ID != '' && env.R2_ACCESS_KEY_ID != '' && env.R2_SECRET_ACCESS_KEY != '' && env.R2_BUCKET != '' }}
