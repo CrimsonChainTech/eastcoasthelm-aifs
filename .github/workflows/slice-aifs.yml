@@ -13,6 +13,7 @@ on:
 permissions:
   contents: read
   pages: write
+  actions: read
   id-token: write
 
 concurrency:
@@ -212,8 +213,36 @@ jobs:
         with:
           path: ./dist
 
-      - name: Deploy to GitHub Pages
-        id: deploy_pages
+      - name: Wait for artifact metadata indexing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sleep 3
+          for attempt in 1 2 3 4 5 6; do
+            COUNT=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?name=github-pages" --jq '.total_count' 2>/dev/null || echo "0")
+            if [ "${COUNT:-0}" -ge 1 ]; then
+              echo "Verified github-pages artifact indexed by GitHub API (attempt $attempt, count=$COUNT)."
+              exit 0
+            fi
+            echo "Artifact metadata not indexed yet (attempt $attempt/6); waiting 4s..."
+            sleep 4
+          done
+          echo "Proceeding to deploy-pages after metadata wait window."
+
+      - name: Deploy to GitHub Pages (Primary)
+        id: pages_primary
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+
+      - name: Pause before GitHub Pages retry
+        if: steps.pages_primary.outcome != 'success'
+        run: |
+          echo "Primary Pages deploy failed -- waiting 10s before retry..."
+          sleep 10
+
+      - name: Deploy to GitHub Pages (Fallback Attempt)
+        if: steps.pages_primary.outcome != 'success'
+        id: deployment
         uses: actions/deploy-pages@v5
 
       - name: Optional Upload to Cloudflare R2
