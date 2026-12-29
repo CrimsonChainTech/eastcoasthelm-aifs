@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
 Slices ECMWF Open Data AIFS Single (stream=oper) and AIFS Single Wave (stream=wave)
-across the entire U.S. East Coast marine corridor (Maine to Key West + 250 NM offshore):
-  Latitude : 23.5 N .. 45.5 N  (0.25 deg -> 89 rows)
-  Longitude: -82.5 W .. -65.0 W (0.25 deg -> 71 cols)
+across the U.S. East Coast & Gulf of Mexico marine corridor (Maine to Key West + Gulf Coast):
+  Latitude : 23.0 N .. 46.0 N  (0.25 deg -> 93 rows)
+  Longitude: -98.0 W .. -65.0 W (0.25 deg -> 133 cols; masked N of 31.2N & W of -83.5W)
 
 Upgrades:
   - Pre-flight complete-cycle verification (+180h & 0h .index check) to avoid mid-rollout hangs
@@ -641,10 +641,26 @@ def _reference_wave_grid(swh_cube: np.ndarray) -> np.ndarray:
     return swh_cube[0]
 
 
+def _is_gulf_basin(lat: float, lon: float) -> bool:
+    if lat >= 30.8 or lon > -80.35:
+        return False
+    if lon <= -83.5:
+        return True
+    if lat < 25.25:
+        keys_spine_lat = (
+            24.55 + max(0.0, (lon - (-81.80))) * 0.45
+            if lon >= -81.80
+            else 24.55
+        )
+        return lat > keys_spine_lat or lon < -81.85
+    fl_spine_lon = -80.95 - max(0.0, lat - 25.5) * 0.34
+    return lon < fl_spine_lon
+
+
 def _nearest_wet_wave_cell(swh2d: np.ndarray, lat: float, lon: float) -> Optional[Tuple[int, int]]:
     r_center = max(0, min(N_LAT - 1, int(round((lat - LAT_MIN) / GRID_STEP))))
     c_center = max(0, min(N_LON - 1, int(round((lon - LON_MIN) / GRID_STEP))))
-    is_gulf = (lat < 31.2) and (lon < -81.3)
+    is_gulf = _is_gulf_basin(lat, lon)
     candidates = []
     # Search up to 3 grid cells (~0.75 deg = ~45 NM) by radial distance with seaward tie-break
     for dr in range(-3, 4):

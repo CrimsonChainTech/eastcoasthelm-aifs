@@ -211,11 +211,11 @@ def build_band_definitions():
             lons = np.round(np.arange(-98.0, -64.99, step), 2)
         else:
             step = 0.08
-            lons = np.round(np.arange(-83.5, -64.99, step), 2)
+            lons = np.round(np.arange(-83.7, -64.99, step), 2)
         lats = np.round(np.arange(float(band), float(band) + 1.001, step), 2)
         la_grid, lo_grid = np.meshgrid(lats, lons, indexing="ij")
-        # Mask out inland Great Plains / interior cells in band 31 north of 31.2N and west of -83.5W
-        active_mask = ((lo_grid >= -83.5) | (la_grid <= 31.2)).ravel()
+        # Pad 31.2N / -83.5W corner by >= 1.5 grid steps so 2x2 bilinear interpolation never blends with 0
+        active_mask = ((lo_grid >= -83.7) | (la_grid <= 31.35)).ravel()
         band_defs[band] = {
             "lats": lats,
             "lons": lons,
