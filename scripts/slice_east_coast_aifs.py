@@ -41,9 +41,9 @@ try:
 except ImportError:
     _HAS_REQUESTS = False
 
-LAT_MIN = 23.5
-LAT_MAX = 45.5
-LON_MIN = -82.5
+LAT_MIN = 23.0
+LAT_MAX = 46.0
+LON_MIN = -98.0
 LON_MAX = -65.0
 GRID_STEP = 0.25
 
@@ -101,6 +101,21 @@ PRESET_STATIONS: List[Tuple[str, float, float]] = [
     ("jupiter_fl", 26.9440, -80.0715),
     ("miami_fl", 25.7600, -80.1250),
     ("key_west_fl", 24.5557, -81.8079),
+    # Florida Gulf Coast (14 presets)
+    ("naples_fl", 26.0920, -81.8050),
+    ("fort_myers_fl", 26.4520, -82.0180),
+    ("boca_grande_fl", 26.7180, -82.2640),
+    ("venice_sarasota_fl", 27.3180, -82.5850),
+    ("tampa_bay_fl", 27.6010, -82.7620),
+    ("clearwater_fl", 27.9760, -82.8350),
+    ("crystal_river_fl", 28.8850, -82.7520),
+    ("cedar_key_fl", 29.1260, -83.0480),
+    ("steinhatchee_fl", 29.6650, -83.4250),
+    ("st_marks_fl", 30.0450, -84.1850),
+    ("apalachicola_fl", 29.6120, -84.9580),
+    ("panama_city_fl", 30.1220, -85.7350),
+    ("destin_fl", 30.3840, -86.5140),
+    ("pensacola_fl", 30.3220, -87.3080),
 ]
 
 
@@ -629,20 +644,24 @@ def _reference_wave_grid(swh_cube: np.ndarray) -> np.ndarray:
 def _nearest_wet_wave_cell(swh2d: np.ndarray, lat: float, lon: float) -> Optional[Tuple[int, int]]:
     r_center = max(0, min(N_LAT - 1, int(round((lat - LAT_MIN) / GRID_STEP))))
     c_center = max(0, min(N_LON - 1, int(round((lon - LON_MIN) / GRID_STEP))))
-    best: Optional[Tuple[float, int, int]] = None
-    # Search up to 3 grid cells (~0.75 deg = ~45 NM, prioritizing eastward/seaward nodes)
-    for radius in range(0, 4):
-        for dr in range(-radius, radius + 1):
-            for dc in range(-radius, radius + 1):
-                rr, cc = r_center + dr, c_center + dc
-                if 0 <= rr < N_LAT and 0 <= cc < N_LON:
-                    v = float(swh2d[rr, cc])
-                    if math.isfinite(v) and 0.01 <= v <= 35.0:
-                        dist = math.hypot(dr, dc) - (0.05 if dc > 0 else 0.0)
-                        if best is None or dist < best[0]:
-                            best = (dist, rr, cc)
-        if best is not None:
-            return best[1], best[2]
+    is_gulf = (lat < 31.2) and (lon < -81.3)
+    candidates = []
+    # Search up to 3 grid cells (~0.75 deg = ~45 NM) by radial distance with seaward tie-break
+    for dr in range(-3, 4):
+        for dc in range(-3, 4):
+            dist2 = dr * dr + dc * dc
+            if dist2 > 10:
+                continue
+            seaward_bias = (dc * 0.01 + dr * 0.005) if is_gulf else (-dc * 0.01 + dr * 0.005)
+            candidates.append((dist2 + seaward_bias, dr, dc))
+    candidates.sort(key=lambda item: item[0])
+    for _, dr, dc in candidates:
+        rr = r_center + dr
+        cc = c_center + dc
+        if 0 <= rr < N_LAT and 0 <= cc < N_LON:
+            val = float(swh2d[rr, cc])
+            if math.isfinite(val) and 0.01 <= val <= 35.0:
+                return (rr, cc)
     return None
 
 
@@ -773,6 +792,7 @@ def export_static_json_tree(
         payload = {
             "v": 1,
             "id": spot_id,
+            "spotId": spot_id,
             "cycle": cycle_iso,
             "lat": slat,
             "lon": slon,
@@ -825,18 +845,24 @@ def export_static_json_tree(
         r_slice = slice(r_start, r_end + 1)
         lats = [round(LAT_MIN + r * GRID_STEP, 2) for r in range(r_start, r_end + 1)]
 
+        band_lon_min = -98.0 if lat_band <= 31 else -83.5
+        c_start = max(0, int(round((band_lon_min - LON_MIN) / GRID_STEP)))
+        c_slice = slice(c_start, N_LON)
+        actual_lon_min = round(LON_MIN + c_start * GRID_STEP, 2)
+        band_n_lon = N_LON - c_start
+
         steps_payload = []
         for s_idx, step_h in enumerate(STEPS_HOURS):
             t_ms = cycle_ms + step_h * 3_600_000
             steps_payload.append({
                 "t": t_ms,
-                "u10": u10_q[s_idx, r_slice, :].ravel().tolist(),
-                "v10": v10_q[s_idx, r_slice, :].ravel().tolist(),
-                "tmp10": tmp10_q[s_idx, r_slice, :].ravel().tolist(),
-                "p10": p10_q[s_idx, r_slice, :].ravel().tolist(),
-                "swh100": swh100_q[s_idx, r_slice, :].ravel().tolist(),
-                "mwp10": mwp10_q[s_idx, r_slice, :].ravel().tolist(),
-                "mwd": mwd_q[s_idx, r_slice, :].ravel().tolist(),
+                "u10": u10_q[s_idx, r_slice, c_slice].ravel().tolist(),
+                "v10": v10_q[s_idx, r_slice, c_slice].ravel().tolist(),
+                "tmp10": tmp10_q[s_idx, r_slice, c_slice].ravel().tolist(),
+                "p10": p10_q[s_idx, r_slice, c_slice].ravel().tolist(),
+                "swh100": swh100_q[s_idx, r_slice, c_slice].ravel().tolist(),
+                "mwp10": mwp10_q[s_idx, r_slice, c_slice].ravel().tolist(),
+                "mwd": mwd_q[s_idx, r_slice, c_slice].ravel().tolist(),
             })
 
         strip_obj = {
@@ -844,9 +870,9 @@ def export_static_json_tree(
             "band": lat_band,
             "cycle": cycle_iso,
             "lats": lats,
-            "lonMin": LON_MIN,
+            "lonMin": actual_lon_min,
             "lonStep": GRID_STEP,
-            "nLon": N_LON,
+            "nLon": band_n_lon,
             "steps": steps_payload,
         }
         _atomic_write_json(os.path.join(out_dir, "strips", f"lat_{lat_band}.json"), strip_obj)

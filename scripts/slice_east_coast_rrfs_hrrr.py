@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-EastCoast Helm — 3 km NOAA RRFS / HRRR Storm-Scale Coastal Slicer (Hours 0..18, $0/mo).
+EastCoast Helm — 3 km NOAA RRFS / HRRR Storm-Scale Atlantic + Gulf Slicer (Hours 0..18, $0/mo).
 Uses HTTP Range byte-slice requests against NOAA Open Data Dissemination (NODD) AWS S3 .idx files
 so only 5 fields (UGRD:10m, VGRD:10m, GUST:surface, TMP:2m, REFC:entire atmosphere) are downloaded
 (~2 MB/hour instead of ~150 MB full GRIB2 files), rotating Lambert Conformal / rotated-pole
 grid-relative winds to true Earth-relative East/North vectors and sanitizing NaN/Inf fill cells
-before cropping the U.S. Atlantic corridor (23.5N..45.5N, 82.5W..65.0W) under dist/v1/rrfs/.
+before cropping the compact Atlantic box (23.0N..46.0N, 83.5W..65.0W) UNION Gulf box
+(23.0N..31.2N, 98.0W..81.0W) — excluding the inland Great Plains — under dist/v1/rrfs/.
 """
 import argparse
 import datetime as dt
@@ -19,6 +20,7 @@ import numpy as np
 import requests
 
 PRESET_SPOTS = [
+    # U.S. Atlantic & Keys (27 presets)
     ("portland_me", 43.6500, -70.2000),
     ("portsmouth_nh", 43.0715, -70.7115),
     ("boston_ma", 42.3550, -70.9500),
@@ -36,16 +38,31 @@ PRESET_SPOTS = [
     ("wrightsville_nc", 34.1869, -77.8058),
     ("southport_nc", 33.9182, -78.0192),
     ("oak_island_nc", 33.9048, -78.2345),
-    ("murrells_sc", 33.5240, -79.0320),
+    ("murrells_sc", 33.5280, -79.0310),
     ("charleston_sc", 32.7525, -79.8580),
     ("hilton_head_sc", 32.1420, -80.7510),
-    ("savannah_ga", 31.9910, -80.8420),
-    ("mayport_fl", 30.3980, -81.3920),
-    ("ponce_inlet_fl", 29.0735, -80.9160),
-    ("canaveral_fl", 28.4110, -80.5620),
-    ("jupiter_fl", 26.9440, -80.0680),
-    ("miami_fl", 25.7585, -80.1250),
-    ("key_west_fl", 24.5450, -81.8080),
+    ("savannah_ga", 32.0285, -80.8520),
+    ("mayport_fl", 30.3965, -81.4018),
+    ("ponce_inlet_fl", 29.0760, -80.9165),
+    ("canaveral_fl", 28.4100, -80.5800),
+    ("jupiter_fl", 26.9440, -80.0715),
+    ("miami_fl", 25.7600, -80.1250),
+    ("key_west_fl", 24.5557, -81.8079),
+    # Florida Gulf Coast (14 presets)
+    ("naples_fl", 26.0920, -81.8050),
+    ("fort_myers_fl", 26.4520, -82.0180),
+    ("boca_grande_fl", 26.7180, -82.2640),
+    ("venice_sarasota_fl", 27.3180, -82.5850),
+    ("tampa_bay_fl", 27.6010, -82.7620),
+    ("clearwater_fl", 27.9760, -82.8350),
+    ("crystal_river_fl", 28.8850, -82.7520),
+    ("cedar_key_fl", 29.1260, -83.0480),
+    ("steinhatchee_fl", 29.6650, -83.4250),
+    ("st_marks_fl", 30.0450, -84.1850),
+    ("apalachicola_fl", 29.6120, -84.9580),
+    ("panama_city_fl", 30.1220, -85.7350),
+    ("destin_fl", 30.3840, -86.5140),
+    ("pensacola_fl", 30.3220, -87.3080),
 ]
 
 WANTED_PATTERNS = [
@@ -55,6 +72,7 @@ WANTED_PATTERNS = [
     ":TMP:2 m above ground:",
     ":REFC:entire atmosphere:",
 ]
+
 
 def get_with_retry(sess, url, headers=None, timeout=25, attempts=3):
     last_err = None
@@ -69,6 +87,7 @@ def get_with_retry(sess, url, headers=None, timeout=25, attempts=3):
                 time.sleep(1.2 * (attempt + 1))
     raise last_err
 
+
 def find_latest_cycle():
     now_utc = dt.datetime.now(dt.timezone.utc)
     sess = requests.Session()
@@ -79,7 +98,7 @@ def find_latest_cycle():
         candidates = [
             (
                 "NOAA 3km RRFS",
-                f"https://noaa-rrfs-pds.s3.amazonaws.com/rrfs_a/rrfs.{ymd}/{hh}/rrfs.t{hh}z.prslev.3km.f{{fhr:03d}}.conus.grib2",
+                f"https://noaa-rrfs-ops-pds.s3.amazonaws.com/rrfs.{ymd}/{hh}/rrfs.t{hh}z.2dfld.3km.f{{fhr:03d}}.conus.grib2",
                 18,
             ),
             (
@@ -97,6 +116,7 @@ def find_latest_cycle():
             except requests.RequestException:
                 continue
     raise RuntimeError("No complete 0..18h NOAA 3km RRFS or HRRR cycle found on AWS NODD")
+
 
 def fetch_byte_sliced_grib(sess, grib_url):
     idx_resp = get_with_retry(sess, grib_url + ".idx", timeout=15)
@@ -122,6 +142,7 @@ def fetch_byte_sliced_grib(sess, grib_url):
         part = get_with_retry(sess, grib_url, headers=hdr, timeout=25)
         blob.extend(part.content)
     return bytes(blob)
+
 
 def decode_hour_slice(grib_bytes):
     with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tf:
@@ -151,6 +172,7 @@ def decode_hour_slice(grib_bytes):
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 
+
 def compute_grid_to_earth_jacobian(lats2d, lons2d):
     cos_lat = np.cos(np.radians(lats2d.astype(np.float64)))
     dlat_dy, dlat_dx = np.gradient(lats2d.astype(np.float64))
@@ -171,9 +193,75 @@ def compute_grid_to_earth_jacobian(lats2d, lons2d):
     jy_n = (jy_n / jmag).astype(np.float32)
     return ix_e, iy_n, jx_e, jy_n
 
+
 def sanitize_to_int_list(arr, lo, hi, nan_fill=0.0):
     clean = np.nan_to_num(arr, nan=nan_fill, posinf=float(hi), neginf=float(lo))
     return np.clip(np.rint(clean), lo, hi).astype(np.int32).tolist()
+
+
+def build_band_definitions():
+    """
+    Compact Atlantic box (23.0N..46.0N, -83.5W..-65.0W) UNION Gulf box (23.0N..31.2N, -98.0W..-81.0W),
+    excluding the inland Great Plains north of 31.2N and west of 83.5W.
+    """
+    band_defs = {}
+    for band in range(23, 46):
+        if band <= 31:
+            step = 0.10
+            lons = np.round(np.arange(-98.0, -64.99, step), 2)
+        else:
+            step = 0.08
+            lons = np.round(np.arange(-83.5, -64.99, step), 2)
+        lats = np.round(np.arange(float(band), float(band) + 1.001, step), 2)
+        la_grid, lo_grid = np.meshgrid(lats, lons, indexing="ij")
+        # Mask out inland Great Plains / interior cells in band 31 north of 31.2N and west of -83.5W
+        active_mask = ((lo_grid >= -83.5) | (la_grid <= 31.2)).ravel()
+        band_defs[band] = {
+            "lats": lats,
+            "lons": lons,
+            "step": step,
+            "active_mask": active_mask,
+            "steps": [],
+            "nn_ij": None,
+        }
+    return band_defs
+
+
+def compute_nearest_indices_for_band(lats2d, lons2d, binfo):
+    blats = binfo["lats"]
+    blons = binfo["lons"]
+    lat_lo = float(blats[0]) - 0.6
+    lat_hi = float(blats[-1]) + 0.6
+    lon_lo = float(blons[0]) - 0.6
+    lon_hi = float(blons[-1]) + 0.6
+
+    mask = (lats2d >= lat_lo) & (lats2d <= lat_hi) & (lons2d >= lon_lo) & (lons2d <= lon_hi)
+    ys, xs = np.where(mask)
+    if len(ys) == 0:
+        ys, xs = np.where((lats2d >= 20.0) & (lats2d <= 48.0) & (lons2d >= -100.0) & (lons2d <= -60.0))
+    sub_la = lats2d[ys, xs]
+    sub_lo = lons2d[ys, xs]
+
+    iy_out = []
+    ix_out = []
+    for la in blats:
+        cos_l = math.cos(math.radians(float(la)))
+        row_mask = np.abs(sub_la - la) <= 0.45
+        if not np.any(row_mask):
+            r_ys, r_xs, r_la, r_lo = ys, xs, sub_la, sub_lo
+        else:
+            r_ys, r_xs, r_la, r_lo = ys[row_mask], xs[row_mask], sub_la[row_mask], sub_lo[row_mask]
+        # Vectorized chunked nearest-neighbor lookup across all longitudes in row
+        d_la2 = (r_la[:, None] - float(la)) ** 2
+        d_lo2 = ((r_lo[:, None] - blons[None, :]) * cos_l) ** 2
+        best_k = np.argmin(d_la2 + d_lo2, axis=0)
+        iy_out.append(r_ys[best_k])
+        ix_out.append(r_xs[best_k])
+    return (
+        np.concatenate(iy_out).astype(np.int32),
+        np.concatenate(ix_out).astype(np.int32),
+    )
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -191,13 +279,9 @@ def main():
     station_series = {sid: [] for sid, _, _ in PRESET_SPOTS}
     station_ij = {}
     rot_jacobian = None
+    band_defs = build_band_definitions()
 
-    lon_grid = np.round(np.arange(-82.5, -64.99, 0.08), 2)
-    band_defs = {}
-    for band in range(23, 45):
-        band_lats = np.round(np.arange(float(band), float(band) + 1.001, 0.08), 2)
-        band_defs[band] = {"lats": band_lats, "steps": [], "nn_ij": None}
-
+    decoded_hours = 0
     for fhr in range(0, 19):
         grib_url = url_tmpl.format(fhr=fhr)
         try:
@@ -233,7 +317,13 @@ def main():
         valid_ms = int((cycle_dt + dt.timedelta(hours=fhr)).timestamp() * 1000)
 
         if not station_ij:
-            mask = (lats2d >= 22.8) & (lats2d <= 45.8) & (lons2d >= -83.2) & (lons2d <= -64.5)
+            mask = (
+                (lats2d >= 22.4)
+                & (lats2d <= 46.5)
+                & (lons2d >= -98.6)
+                & (lons2d <= -64.4)
+                & ((lons2d >= -84.2) | (lats2d <= 31.8))
+            )
             ys, xs = np.where(mask)
             sub_la = lats2d[ys, xs]
             sub_lo = lons2d[ys, xs]
@@ -245,19 +335,7 @@ def main():
                 station_ij[sid] = (int(ys[k]), int(xs[k]))
 
             for band, binfo in band_defs.items():
-                blats = binfo["lats"]
-                ij_list = []
-                for la in blats:
-                    cos_l = math.cos(math.radians(float(la)))
-                    d_la2 = (sub_la - la) ** 2
-                    for lo in lon_grid:
-                        d2 = d_la2 + ((sub_lo - lo) * cos_l) ** 2
-                        k = int(np.argmin(d2))
-                        ij_list.append((int(ys[k]), int(xs[k])))
-                binfo["nn_ij"] = (
-                    np.array([p[0] for p in ij_list], dtype=np.int32),
-                    np.array([p[1] for p in ij_list], dtype=np.int32),
-                )
+                binfo["nn_ij"] = compute_nearest_indices_for_band(lats2d, lons2d, binfo)
 
         for sid, _, _ in PRESET_SPOTS:
             iy, ix = station_ij[sid]
@@ -286,8 +364,9 @@ def main():
 
         for band, binfo in band_defs.items():
             iy_arr, ix_arr = binfo["nn_ij"]
-            u_sub = u_ms[iy_arr, ix_arr] * 1.94384
-            v_sub = v_ms[iy_arr, ix_arr] * 1.94384
+            act = binfo["active_mask"]
+            u_sub = np.where(act, u_ms[iy_arr, ix_arr] * 1.94384, 0.0)
+            v_sub = np.where(act, v_ms[iy_arr, ix_arr] * 1.94384, 0.0)
             spd_sub = np.hypot(u_sub, v_sub)
             u10_deci = sanitize_to_int_list(u_sub * 10.0, -1800, 1800, nan_fill=0.0)
             v10_deci = sanitize_to_int_list(v_sub * 10.0, -1800, 1800, nan_fill=0.0)
@@ -295,15 +374,22 @@ def main():
             if g_ms is not None:
                 g_raw_kt = g_ms[iy_arr, ix_arr] * 1.94384
                 g_fallback_kt = np.maximum(spd_sub + 3.0, spd_sub * 1.30)
-                g_clean_kt = np.where(np.isfinite(g_raw_kt), np.maximum(spd_sub + 2.0, g_raw_kt), g_fallback_kt)
+                g_clean_kt = np.where(act, np.where(np.isfinite(g_raw_kt), np.maximum(spd_sub + 2.0, g_raw_kt), g_fallback_kt), 0.0)
                 step_obj["g10"] = sanitize_to_int_list(g_clean_kt * 10.0, 0, 2200, nan_fill=0.0)
             if t_k is not None:
                 tk_sub = t_k[iy_arr, ix_arr]
-                tf_arr = np.where(np.isfinite(tk_sub), (tk_sub - 273.15) * 9.0 / 5.0 + 32.0, 68.0)
+                tf_arr = np.where(act & np.isfinite(tk_sub), (tk_sub - 273.15) * 9.0 / 5.0 + 32.0, 68.0)
                 step_obj["tmp10"] = sanitize_to_int_list(tf_arr * 10.0, -400, 1300, nan_fill=680.0)
             if refc is not None:
-                step_obj["dbz"] = sanitize_to_int_list(refc[iy_arr, ix_arr], 0, 80, nan_fill=0.0)
+                rf_arr = np.where(act, refc[iy_arr, ix_arr], 0.0)
+                step_obj["dbz"] = sanitize_to_int_list(rf_arr, 0, 80, nan_fill=0.0)
             binfo["steps"].append(step_obj)
+        decoded_hours += 1
+
+    if decoded_hours < 6:
+        raise RuntimeError(
+            f"Only {decoded_hours} RRFS/HRRR forecast hours decoded (< 6 minimum); aborting publish to keep previous valid cycle."
+        )
 
     for sid, series in station_series.items():
         out_p = os.path.join(args.out_dir, "stations", f"{sid}.json")
@@ -312,13 +398,14 @@ def main():
 
     for band, binfo in band_defs.items():
         out_p = os.path.join(args.out_dir, "strips", f"lat_{band}.json")
+        lons = binfo["lons"]
         payload = {
             "cycle": cycle_iso,
             "model": model_label,
             "lats": [float(x) for x in binfo["lats"]],
-            "lonMin": float(lon_grid[0]),
-            "lonStep": 0.08,
-            "nLon": len(lon_grid),
+            "lonMin": float(lons[0]),
+            "lonStep": float(binfo["step"]),
+            "nLon": len(lons),
             "steps": binfo["steps"],
         }
         with open(out_p, "w", encoding="utf-8") as f:
@@ -334,13 +421,18 @@ def main():
                 "earthRelativeRotated": True,
                 "nanHardened": True,
                 "stationsCount": len(PRESET_SPOTS),
-                "latBands": [23, 44],
+                "latBands": [23, 45],
+                "bounds": {
+                    "atlanticBox": {"lat": [23.0, 46.0], "lon": [-83.5, -65.0]},
+                    "gulfBox": {"lat": [23.0, 31.2], "lon": [-98.0, -81.0]},
+                },
                 "source": "NOAA Open Data Dissemination (NODD) AWS S3 Public Domain",
             },
             f,
             indent=2,
         )
-    print(f"Done: wrote {len(PRESET_SPOTS)} stations & 22 coastal 3km strips to {args.out_dir}")
+    print(f"Done: wrote {len(PRESET_SPOTS)} stations & {len(band_defs)} Atlantic+Gulf 3km strips to {args.out_dir}")
+
 
 if __name__ == "__main__":
     main()

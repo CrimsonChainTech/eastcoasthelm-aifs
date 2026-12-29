@@ -83,6 +83,9 @@ jobs:
               "southport_nc", "oak_island_nc", "murrells_sc", "charleston_sc", "hilton_head_sc",
               "savannah_ga", "mayport_fl", "ponce_inlet_fl", "canaveral_fl", "jupiter_fl",
               "miami_fl", "key_west_fl",
+              "naples_fl", "fort_myers_fl", "boca_grande_fl", "venice_sarasota_fl", "tampa_bay_fl",
+              "clearwater_fl", "crystal_river_fl", "cedar_key_fl", "steinhatchee_fl", "st_marks_fl",
+              "apalachicola_fl", "panama_city_fl", "destin_fl", "pensacola_fl",
           ]
           rel_paths = ["meta.json", "rrfs/meta.json"]
           for s in spots:
@@ -192,7 +195,7 @@ jobs:
           </head>
           <body>
             <h1>EastCoast Helm — US East Coast Marine Model Feeds</h1>
-            <p>U.S. Atlantic marine corridor slices (23.5&deg;N&ndash;45.5&deg;N, 82.5&deg;W&ndash;65.0&deg;W):</p>
+            <p>U.S. Atlantic marine corridor slices (23.0&deg;N&ndash;46.0&deg;N, 98.0&deg;W&ndash;65.0&deg;W (Atlantic + Gulf of Mexico)):</p>
             <ul>
               <li><a href="./v1/rrfs/meta.json"><code>/v1/rrfs/meta.json</code></a> — 0&ndash;18h 3 km NOAA RRFS / HRRR Storm-Scale Wind &amp; Outflow Gusts</li>
               <li><a href="./v1/rrfs/stations/southport_nc.json"><code>/v1/rrfs/stations/southport_nc.json</code></a> — Sample 3 km preset station</li>
